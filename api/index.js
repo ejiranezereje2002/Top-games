@@ -8,7 +8,7 @@ module.exports = async (req, res) => {
 
   // landing page
   if (path === "/") {
-    res.setHeader("Content-Type", "text/html");
+    res.setHeader("Content-Type", "text/html; charset=utf-8"););
     return res.end(
       `<h2>Top Games addon is running ✅</h2>
        <p>Manifest: <a href="/manifest.json">/manifest.json</a></p>`
