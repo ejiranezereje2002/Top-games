@@ -1,138 +1,79 @@
-const express = require('express');
-const cors = require('cors');
+// Env vars (set in Vercel):
+//  SOURCES      JSON array of catalog URLs from your other addons
+//  KEYWORDS     comma-separated, highest priority first
+//  CATALOG_TYPE type used by your sports addons (tv / movie / events ...)
+//  ONLY_MATCHES "true" = show only items matching KEYWORDS
 
-const app = express();
-app.use(cors());
-
-// 1. Add the manifest.json URLs of your existing sports addons here
-const SOURCE_ADDONS = [
-  "https://pengu.uk/%7B%22auth_token%22%3A%222rd755HIj1QqyKdgl9nZSil8pGab37U4UPpSkUiPflI%22%7D/manifest.json"
-];
-
-// 2. Keywords to filter for "Top Games" (case-insensitive)
-const TOP_KEYWORDS = [
-  "premier league", "champions league", "la liga", "serie a", "bundesliga",
-  "real madrid", "barcelona", "arsenal", "liverpool", "man city", "man united",
-  "bayern", "psg", "inter", "juventus", "nba", "lakers", "warriors", "celtics",
-  "nfl", "chiefs", "ufc", "boxing", "main event", "ppv", "final", "derby"
-];
+const SOURCES = JSON.parse(process.env.SOURCES || "[]");
+const KEYWORDS = (process.env.KEYWORDS || "")
+  .toLowerCase().split(",").map(s => s.trim()).filter(Boolean);
+const TYPE = process.env.CATALOG_TYPE || "tv";
+const ONLY_MATCHES = process.env.ONLY_MATCHES === "true";
 
 const manifest = {
-  id: "org.custom.topgames.aggregator",
+  id: "community.top.games",
   version: "1.0.0",
-  name: "🔥 Top Live Games",
-  description: "Aggregates big matches from your other sports addons to the top.",
-  resources: ["catalog", "meta", "stream"],
-  types: ["tv", "movie", "channel"],
-  catalogs: [
-    {
-      type: "tv",
-      id: "top_games_feed",
-      name: "🔥 Top Games Right Now"
-    }
-  ]
+  name: "Top Games",
+  description: "Pins your favorite games from other addons to one row",
+  resources: ["catalog"],
+  types: [TYPE],
+  catalogs: [{ type: TYPE, id: "top-games", name: "🔥 Top Games" }],
 };
 
-// Helper to strip '/manifest.json' to get base URL
-const getBaseUrl = (manifestUrl) => manifestUrl.replace(/\/manifest\.json\/?$/, '');
+async function fetchCatalog(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 7000);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal });
+    const j = await r.json();
+    return j.metas || [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-// Helper to check if a match title is a "Top Game"
-const isTopGame = (name = "") => {
-  const lowerName = name.toLowerCase();
-  return TOP_KEYWORDS.some(keyword => lowerName.includes(keyword.toLowerCase()));
+function score(meta) {
+  const text = `${meta.name || ""} ${meta.description || ""}`.toLowerCase();
+  const i = KEYWORDS.findIndex(k => text.includes(k));
+  return i === -1 ? 999 : i;
+}
+
+module.exports = async (req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  const path = req.url.split("?")[0];
+
+  if (path.endsWith("/manifest.json")) {
+    return res.end(JSON.stringify(manifest));
+  }
+
+  if (path.startsWith("/catalog/")) {
+    const results = await Promise.allSettled(SOURCES.map(fetchCatalog));
+    const seen = new Set();
+    let metas = results
+      .flatMap(r => (r.status === "fulfilled" ? r.value : []))
+      .filter(m => {
+        const key = (m.name || m.id).toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .map(m => ({ m, s: score(m) }))
+      .sort((a, b) => a.s - b.s)
+      .filter(x => !ONLY_MATCHES || x.s !== 999)
+      .map(x => x.m);
+
+    // optional search support: /catalog/tv/top-games/search=liverpool.json
+    const search = decodeURIComponent(path).match(/search=([^/]+)\.json$/);
+    if (search) {
+      const q = search[1].toLowerCase();
+      metas = metas.filter(m => (m.name || "").toLowerCase().includes(q));
+    }
+
+    res.setHeader("Cache-Control", "s-maxage=120, stale-while-revalidate=600");
+    return res.end(JSON.stringify({ metas }));
+  }
+
+  res.statusCode = 404;
+  res.end(JSON.stringify({ error: "not found" }));
 };
-
-// Manifest Route
-app.get('/manifest.json', (req, res) => {
-  res.json(manifest);
-});
-
-// Catalog Route: Fetches from all source addons and filters top games
-app.get('/catalog/:type/:id.json', async (req, res) => {
-  if (req.params.id !== 'top_games_feed') {
-    return res.json({ metas: [] });
-  }
-
-  let topMetas = [];
-
-  for (let i = 0; i < SOURCE_ADDONS.length; i++) {
-    const baseUrl = getBaseUrl(SOURCE_ADDONS[i]);
-    try {
-      const manifestRes = await fetch(SOURCE_ADDONS[i]);
-      const sourceManifest = await manifestRes.json();
-
-      if (!sourceManifest.catalogs) continue;
-
-      // Fetch every catalog listed in the source addon
-      for (const cat of sourceManifest.catalogs) {
-        const catUrl = `${baseUrl}/catalog/${cat.type}/${cat.id}.json`;
-        const catRes = await fetch(catUrl);
-        const catData = await catRes.json();
-
-        if (catData.metas && Array.isArray(catData.metas)) {
-          const filtered = catData.metas
-            .filter(item => isTopGame(item.name))
-            .map(item => ({
-              ...item,
-              // Tag the ID with the source index so we know where to fetch streams later
-              id: `agg_${i}::${item.type}::${item.id}`,
-              type: "tv"
-            }));
-
-          topMetas.push(...filtered);
-        }
-      }
-    } catch (err) {
-      console.error(`Failed to fetch from ${baseUrl}:`, err.message);
-    }
-  }
-
-  // Remove duplicates by match name
-  const uniqueMetas = Array.from(new Map(topMetas.map(m => [m.name, m])).values());
-
-  res.json({ metas: uniqueMetas });
-});
-
-// Meta Route: Forwards the metadata request to the original addon
-app.get('/meta/:type/:id.json', async (req, res) => {
-  const rawId = decodeURIComponent(req.params.id);
-  if (!rawId.startsWith('agg_')) return res.json({ meta: null });
-
-  const [prefix, origType, ...origIdParts] = rawId.split('::');
-  const sourceIndex = parseInt(prefix.replace('agg_', ''), 10);
-  const origId = origIdParts.join('::');
-  const baseUrl = getBaseUrl(SOURCE_ADDONS[sourceIndex]);
-
-  try {
-    const response = await fetch(`${baseUrl}/meta/${origType}/${encodeURIComponent(origId)}.json`);
-    const data = await response.json();
-    if (data.meta) {
-      data.meta.id = rawId;
-      data.meta.type = "tv";
-    }
-    res.json(data);
-  } catch (err) {
-    res.json({ meta: null });
-  }
-});
-
-// Stream Route: Forwards the stream request to the original addon
-app.get('/stream/:type/:id.json', async (req, res) => {
-  const rawId = decodeURIComponent(req.params.id);
-  if (!rawId.startsWith('agg_')) return res.json({ streams: [] });
-
-  const [prefix, origType, ...origIdParts] = rawId.split('::');
-  const sourceIndex = parseInt(prefix.replace('agg_', ''), 10);
-  const origId = origIdParts.join('::');
-  const baseUrl = getBaseUrl(SOURCE_ADDONS[sourceIndex]);
-
-  try {
-    const response = await fetch(`${baseUrl}/stream/${origType}/${encodeURIComponent(origId)}.json`);
-    const data = await response.json();
-    res.json(data);
-  } catch (err) {
-    res.json({ streams: [] });
-  }
-});
-
-module.exports = app;
