@@ -13,24 +13,28 @@ const KEYWORDS = (process.env.KEYWORDS || "")
   .toLowerCase().split(",").map(s => s.trim()).filter(Boolean);
 const TYPE = process.env.CATALOG_TYPE || "tv";
 const ONLY_MATCHES = process.env.ONLY_MATCHES === "true";
+const HIDE_FINISHED = process.env.HIDE_FINISHED !== "false";
+
+const FINISHED = /\b(FT|full[\s-]?time|finished|final score|ended|completed|replay)\b/i;
 
 const manifest = {
   id: "community.top.games",
-  version: "1.0.0",
+  version: "1.1.0",
   name: "Top Games",
-  description: "Pins your favorite games from other addons to one row",
+  description: "Live and upcoming games from your favorite leagues in one row",
   resources: ["catalog"],
   types: [TYPE],
   catalogs: [{ type: TYPE, id: "top-games", name: "🔥 Top Games" }],
 };
 
-async function fetchCatalog(url) {
+async function fetchCatalog(url, order) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 7000);
   try {
     const r = await fetch(url, { signal: ctrl.signal });
     const j = await r.json();
-    return Array.isArray(j.metas) ? j.metas : [];
+    const metas = Array.isArray(j.metas) ? j.metas : [];
+    return metas.map(m => ({ m, order }));
   } finally {
     clearTimeout(timer);
   }
@@ -40,6 +44,11 @@ function score(meta) {
   const text = `${meta.name || ""} ${meta.description || ""}`.toLowerCase();
   const i = KEYWORDS.findIndex(k => text.includes(k));
   return i === -1 ? 999 : i;
+}
+
+function isFinished(meta) {
+  const text = `${meta.name || ""} ${meta.description || ""} ${meta.releaseInfo || ""}`;
+  return FINISHED.test(text);
 }
 
 module.exports = async (req, res) => {
@@ -56,7 +65,6 @@ module.exports = async (req, res) => {
       return res.end(
         `<h2>Top Games addon is running ✅</h2>
          <p>Sources loaded: ${SOURCES.length}</p>
-         <ul>${SOURCES.map(s => `<li>${s}</li>`).join("")}</ul>
          <p>Manifest: <a href="/manifest.json">/manifest.json</a></p>`
       );
     }
@@ -66,20 +74,24 @@ module.exports = async (req, res) => {
     }
 
     if (path.startsWith("/catalog/")) {
-      const results = await Promise.allSettled(SOURCES.map(fetchCatalog));
+      const results = await Promise.allSettled(
+        SOURCES.map((url, i) => fetchCatalog(url, i))
+      );
       const seen = new Set();
-      let metas = results
+      let items = results
         .flatMap(r => (r.status === "fulfilled" ? r.value : []))
-        .filter(m => {
+        .filter(({ m }) => !(HIDE_FINISHED && isFinished(m)))
+        .map(x => ({ ...x, s: score(x.m) }))
+        .filter(x => !ONLY_MATCHES || x.s !== 999)
+        .sort((a, b) => a.order - b.order || a.s - b.s)
+        .filter(({ m }) => {
           const key = String(m.name || m.id || "").toLowerCase();
           if (!key || seen.has(key)) return false;
           seen.add(key);
           return true;
-        })
-        .map(m => ({ m, s: score(m) }))
-        .sort((a, b) => a.s - b.s)
-        .filter(x => !ONLY_MATCHES || x.s !== 999)
-        .map(x => x.m);
+        });
+
+      let metas = items.map(x => x.m);
 
       const search = path.match(/search=([^/]+)\.json$/);
       if (search) {
@@ -87,7 +99,7 @@ module.exports = async (req, res) => {
         metas = metas.filter(m => (m.name || "").toLowerCase().includes(q));
       }
 
-      res.setHeader("Cache-Control", "s-maxage=120, stale-while-revalidate=600");
+      res.setHeader("Cache-Control", "s-maxage=60, stale-while-revalidate=300");
       return res.end(JSON.stringify({ metas }));
     }
 
